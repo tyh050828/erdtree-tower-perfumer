@@ -57,11 +57,49 @@ const REFILL_TARGETS: [(u32, i32); 4] = [
     (AROMATIC_POISON, 4),
 ];
 
-// 原版宿主 items::give 单批限制 <= 2 项；其余装备与香药在 on_tick 逐件补发
+// 原版宿主 items::give 单批限制 <= 2 项（v142 回退使用）；v145 起按 2 件自动分批发放 4 种初始香药
 static STARTING_ITEMS: [[i32; 3]; 2] = [
     [PERFUMER_BOTTLE_RAW, 1, -1],
     [(0x1000_0000 | PERFUMER_HOOD_RAW) as i32, 1, -1],
 ];
+
+static STARTING_ITEMS_V145: [[i32; 3]; 4] = [
+    [(0x4000_0000 | PERFUMER_EMPTY_BOTTLE) as i32, 10, -1],
+    [(0x4000_0000 | AROMATIC_UPLIFTING) as i32, 3, -1],
+    [(0x4000_0000 | AROMATIC_SPARK) as i32, 5, -1],
+    [(0x4000_0000 | AROMATIC_POISON) as i32, 4, -1],
+];
+
+const TOWER_CLASS_REPLACE_KIT: u32 = 1;
+const TOWER_CLASS_DISABLE_BASE_PASSIVE: u32 = 2;
+const ID_PERFUMER_CLASS: &str = "tyh050828.perfumer:perfumer";
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct TowerClassRulesV1 {
+    pub flags: u32,
+    pub weapons: [u32; 6],
+    pub ammo: [u32; 4],
+    pub ammo_count: [u32; 4],
+    pub armor: [u32; 4],
+    pub spells: [u32; 2],
+}
+
+fn perfumer_class_rules() -> TowerClassRulesV1 {
+    TowerClassRulesV1 {
+        flags: TOWER_CLASS_REPLACE_KIT | TOWER_CLASS_DISABLE_BASE_PASSIVE,
+        weapons: [PERFUMER_SHIELD_RAW as u32, PERFUMER_BOTTLE_RAW as u32, 0, 0, 0, 0],
+        ammo: [0; 4],
+        ammo_count: [0; 4],
+        armor: [
+            PERFUMER_HOOD_RAW,
+            PERFUMER_EXTRA_ARMOR_IDS[0],
+            PERFUMER_EXTRA_ARMOR_IDS[1],
+            PERFUMER_EXTRA_ARMOR_IDS[2],
+        ],
+        spells: [0; 2],
+    }
+}
 
 const PERFUMER_ART_RGBA: &[u8] = include_bytes!("../assets/perfumer-art.rgba");
 
@@ -227,11 +265,30 @@ pub struct TowerPluginApiV1 {
     pub register_image: Option<extern "C" fn(i32, *const c_char, *const u8, u32, u32) -> i32>,
     pub set_ember_icon: Option<extern "C" fn(i32, *const c_char, *const c_char) -> i32>,
     pub set_class_art: Option<extern "C" fn(i32, *const c_char, *const c_char) -> i32>,
+    pub set_class_rules: Option<extern "C" fn(i32, *const c_char, *const TowerClassRulesV1) -> i32>,
+    pub register_class_hooks: Option<extern "C" fn(i32, *const c_char, *const TowerHooksV1) -> i32>,
+    pub get_custom_class_id: Option<extern "C" fn(*mut c_char, u32) -> i32>,
 }
 
 static HOST_API: AtomicUsize = AtomicUsize::new(0);
 static MOD_HANDLE: AtomicI32 = AtomicI32::new(-1);
 static HOOK_INSTALLED: AtomicBool = AtomicBool::new(false);
+static HAS_CLASS_RULES: AtomicBool = AtomicBool::new(false);
+
+fn active_custom_class_id() -> Option<String> {
+    if !HAS_CLASS_RULES.load(Ordering::Acquire) {
+        return None;
+    }
+    let api = api_ref()?;
+    let getter = api.get_custom_class_id?;
+    let mut buf = [0u8; 96];
+    let rc = getter(buf.as_mut_ptr() as *mut c_char, buf.len() as u32);
+    if rc <= 0 {
+        return None;
+    }
+    let len = (rc as usize).min(buf.len() - 1);
+    std::str::from_utf8(&buf[..len]).ok().map(str::to_owned)
+}
 
 // 战斗钩子快路径原子快照（禁止在伤害回调里拿重锁或读写游戏世界对象）
 static RNG_STATE: AtomicU64 = AtomicU64::new(0);
@@ -668,7 +725,36 @@ extern "C" fn hook_on_tick(ctx: *const TowerTickContext) {
             return;
         };
 
-        if !is_perfumer {
+        if HAS_CLASS_RULES.load(Ordering::Acquire) {
+            if !is_perfumer {
+                match active_custom_class_id().as_deref() {
+                    Some(ID_PERFUMER_CLASS) => {
+                        set_state_u64(KEY_PERFUMER_SEED, seed);
+                        if let Ok(mut rt) = runtime_state().lock() {
+                            rt.active_seed = Some(seed);
+                        }
+                        show_notice("【调香师已就位】不枯香囊与香雾共振已激活", 4500);
+                        emit_log(format!("perfumer v145 run confirmed seed={seed}"));
+                    }
+                    Some(_) => {
+                        if let Ok(mut rt) = runtime_state().lock() {
+                            rt.not_perfumer_seed = Some(seed);
+                        }
+                        disable_runtime_hooks();
+                        return;
+                    }
+                    None => {
+                        if ctx.snapshot.in_combat != 0 {
+                            if let Ok(mut rt) = runtime_state().lock() {
+                                rt.not_perfumer_seed = Some(seed);
+                            }
+                            disable_runtime_hooks();
+                        }
+                        return;
+                    }
+                }
+            }
+        } else if !is_perfumer {
             if ctx.snapshot.base_class_index != BASE_CLASS_SAMURAI {
                 if let Ok(mut rt) = runtime_state().lock() {
                     rt.not_perfumer_seed = Some(seed);
@@ -704,11 +790,14 @@ extern "C" fn hook_on_tick(ctx: *const TowerTickContext) {
             return;
         }
 
-        // 首次确认局后逐件补发调香师盾、防具三件套及基础香药（避开宿主 >2 项报错限制）
-        grant_starting_kit_if_needed(seed, kit_done);
+        // v145 下武器、防具、护符与 4 种香药已由宿主原生发放；仅 v142 回退需补发余下装备
+        let uses_class_rules = HAS_CLASS_RULES.load(Ordering::Acquire);
+        if !uses_class_rules {
+            grant_starting_kit_if_needed(seed, kit_done);
+        }
 
         let data = unsafe { player.player_game_data.as_ref() };
-        if kit_done || get_state_u64(KEY_KIT_SEED) == Some(seed) {
+        if uses_class_rules || kit_done || get_state_u64(KEY_KIT_SEED) == Some(seed) {
             refill_for_room_if_needed(
                 data,
                 seed,
@@ -822,6 +911,8 @@ pub extern "C" fn erdtree_tower_plugin_init(api: *const TowerPluginApiV1) -> i32
     const BASE_V1_SIZE: usize = std::mem::offset_of!(TowerPluginApiV1, register_image);
     const ART_V1_SIZE: usize =
         std::mem::offset_of!(TowerPluginApiV1, set_class_art) + std::mem::size_of::<usize>();
+    const CLASS_RULES_V1_SIZE: usize =
+        std::mem::offset_of!(TowerPluginApiV1, get_custom_class_id) + std::mem::size_of::<usize>();
 
     if api_ref.api_version != API_VERSION || (api_ref.struct_size as usize) < BASE_V1_SIZE {
         return TOWER_ERR_INVALID_ARG;
@@ -829,7 +920,7 @@ pub extern "C" fn erdtree_tower_plugin_init(api: *const TowerPluginApiV1) -> i32
 
     let desc = TowerModDesc {
         id: c"tyh050828.perfumer".as_ptr(),
-        version: c"1.0.0".as_ptr(),
+        version: c"1.1.0".as_ptr(),
         name: c"调香师职业（Demo）".as_ptr(),
         author: c"蓝波大人".as_ptr(),
         scope: SCOPE_GAMEPLAY,
@@ -841,6 +932,16 @@ pub extern "C" fn erdtree_tower_plugin_init(api: *const TowerPluginApiV1) -> i32
     HOST_API.store(api as usize, Ordering::Release);
     MOD_HANDLE.store(handle, Ordering::Release);
 
+    let supports_class_rules = (api_ref.struct_size as usize) >= CLASS_RULES_V1_SIZE
+        && api_ref.set_class_rules.is_some()
+        && api_ref.get_custom_class_id.is_some();
+
+    let (items_ptr, items_len) = if supports_class_rules {
+        (STARTING_ITEMS_V145.as_ptr(), STARTING_ITEMS_V145.len() as u32)
+    } else {
+        (STARTING_ITEMS.as_ptr(), STARTING_ITEMS.len() as u32)
+    };
+
     let perfumer_class = TowerClassDef {
         id: c"tyh050828.perfumer:perfumer".as_ptr(),
         name: c"调香师 (Demo)".as_ptr(),
@@ -850,10 +951,17 @@ pub extern "C" fn erdtree_tower_plugin_init(api: *const TowerPluginApiV1) -> i32
             .as_ptr(),
         base_class_index: BASE_CLASS_SAMURAI,
         starting_talisman: PERFUMER_TALISMAN,
-        starting_items: STARTING_ITEMS.as_ptr(),
-        starting_item_count: STARTING_ITEMS.len() as u32,
+        starting_items: items_ptr,
+        starting_item_count: items_len,
     };
     let _ = (api_ref.register_class)(handle, &perfumer_class);
+
+    if supports_class_rules && let Some(set_rules) = api_ref.set_class_rules {
+        let rules = perfumer_class_rules();
+        if set_rules(handle, c"tyh050828.perfumer:perfumer".as_ptr(), &rules) == TOWER_OK {
+            HAS_CLASS_RULES.store(true, Ordering::Release);
+        }
+    }
 
     // 兼容未来 v143+ 宿主的自定义职业立绘接口（v142 因 struct_size 较小安全跳过）
     if (api_ref.struct_size as usize) >= ART_V1_SIZE
@@ -966,11 +1074,11 @@ pub extern "C" fn erdtree_tower_plugin_init(api: *const TowerPluginApiV1) -> i32
     match unsafe { damage_hook::install() } {
         Ok(()) => {
             HOOK_INSTALLED.store(true, Ordering::Release);
-            emit_log("perfumer plugin v1.0.0 initialized (before_hp hook + D2D HUD ready)");
+            emit_log("perfumer plugin v1.1.0 initialized (v145 ClassRules + art + before_hp hook ready)");
         }
         Err(e) => {
             HOOK_INSTALLED.store(false, Ordering::Release);
-            emit_log(format!("perfumer plugin v1.0.0 safe fallback: {e}"));
+            emit_log(format!("perfumer plugin v1.1.0 safe fallback: {e}"));
         }
     }
 
@@ -1008,8 +1116,19 @@ mod tests {
             assert!(valid_sdk_id(id), "invalid id: {id}");
             assert!(id.contains(':'), "missing colon in {id}");
         }
+        assert_eq!(std::mem::size_of::<TowerClassRulesV1>(), 21 * 4);
+        let rules = perfumer_class_rules();
+        assert_eq!(rules.flags, TOWER_CLASS_REPLACE_KIT | TOWER_CLASS_DISABLE_BASE_PASSIVE);
+        assert!(
+            rules
+                .weapons
+                .iter()
+                .chain(&rules.armor)
+                .all(|&id| id <= 0x0fff_ffff)
+        );
         assert_eq!(STARTING_ITEMS.len(), 2);
         assert!(STARTING_ITEMS.len() <= 2, "host items::give rejects batches > 2");
+        assert_eq!(STARTING_ITEMS_V145.len(), 4);
         assert_eq!(PERFUMER_ART_RGBA.len(), 512 * 512 * 4);
 
         let manifest = include_str!("../erdtree-tower-mod.json");
