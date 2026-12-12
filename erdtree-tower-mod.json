@@ -1,0 +1,11 @@
+{
+  "id": "tyh050828.perfumer",
+  "name": "调香师职业（Demo）",
+  "description": "【Demo｜爬塔 2.6.0+ / 法环 2.6.x~2.7.2.0】工坊轻量插件版（香雾共振/自动补药/专属余烬与商店/HUD）；含独立栏位、12 格特质树、熟练度与自动换装的「完整原生版」请点右下角主页前往 GitHub 下载。",
+  "author": "蓝波大人",
+  "version": "1.0.0",
+  "scope": "gameplay",
+  "api_version": 1,
+  "asset": "perfumer_plugin.dll",
+  "icon": "icon.png"
+}

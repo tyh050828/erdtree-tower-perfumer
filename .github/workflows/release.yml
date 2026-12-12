@@ -1,0 +1,39 @@
+name: Build and Release Perfumer Workshop Plugin
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Run tests
+        run: cargo test --target x86_64-pc-windows-msvc
+
+      - name: Build plugin DLL
+        run: cargo build --release --target x86_64-pc-windows-msvc
+
+      - name: Stage release artifact
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path release -Force | Out-Null
+          Copy-Item target/x86_64-pc-windows-msvc/release/perfumer_plugin.dll release/perfumer_plugin.dll -Force
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release/perfumer_plugin.dll
