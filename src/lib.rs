@@ -4,6 +4,7 @@
 
 mod damage_hook;
 mod hud;
+mod starting_ash;
 
 use std::ffi::{CStr, CString, c_char};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -113,6 +114,7 @@ const ID_EVENT_SECRET_GARDEN: &str = "tyh050828.perfumer:secret_garden";
 const KEY_PERFUMER_SEED: &str = "tyh050828.perfumer:seed";
 const KEY_KIT_SEED: &str = "tyh050828.perfumer:kit_seed";
 const KEY_LAST_EVENT_NODE: &str = "tyh050828.perfumer:last_ev_node";
+const KEY_ASH_SEED: &str = "tyh050828.perfumer:ash_seed";
 
 const BIT_ENDLESS_SATCHEL: u32 = 1 << 0;
 const BIT_SECRET_BLEND: u32 = 1 << 1;
@@ -320,6 +322,8 @@ struct RuntimeState {
     last_counts: Option<(u64, [u64; 6])>,
     skip_consume_check: bool,
     last_event_node: Option<String>,
+    ash_granted_seed: Option<u64>,
+    pending_ash_swap: Option<starting_ash::PendingAshSwap>,
 }
 
 fn runtime_state() -> &'static Mutex<RuntimeState> {
@@ -751,7 +755,7 @@ extern "C" fn hook_on_tick(ctx: *const TowerTickContext) {
 
     let _ = catch_unwind(AssertUnwindSafe(|| {
         let seed = ctx.snapshot.seed;
-        let (is_perfumer, kit_done, room_kind) = {
+        let (is_perfumer, kit_done, ash_done, room_kind) = {
             let Ok(rt) = runtime_state().lock() else {
                 return;
             };
@@ -761,6 +765,7 @@ extern "C" fn hook_on_tick(ctx: *const TowerTickContext) {
             (
                 rt.active_seed == Some(seed) || get_state_u64(KEY_PERFUMER_SEED) == Some(seed),
                 rt.kit_granted_seed == Some(seed) || get_state_u64(KEY_KIT_SEED) == Some(seed),
+                rt.ash_granted_seed == Some(seed) || get_state_u64(KEY_ASH_SEED) == Some(seed),
                 rt.last_room_kind,
             )
         };
@@ -840,7 +845,58 @@ extern "C" fn hook_on_tick(ctx: *const TowerTickContext) {
             grant_starting_kit_if_needed(seed, kit_done);
         }
 
-        let data = unsafe { player.player_game_data.as_ref() };
+        let data = unsafe { player.player_game_data.as_mut() };
+
+        // 补齐起手武器（火花调香瓶）与盾牌（调香师盾）的原版随机战灰，并自动装入 R1/L1、清理白板旧件
+        let pending_swap = runtime_state()
+            .lock()
+            .ok()
+            .and_then(|mut rt| rt.pending_ash_swap.take());
+        if let Some(mut swap) = pending_swap {
+            if swap.seed == seed {
+                match starting_ash::step_pending_swap(data, &mut swap) {
+                    starting_ash::SwapProgress::Waiting => {
+                        if let Ok(mut rt) = runtime_state().lock() {
+                            rt.pending_ash_swap = Some(swap);
+                        }
+                    }
+                    starting_ash::SwapProgress::Completed { equipped, removed_old } => {
+                        emit_log(format!(
+                            "perfumer starting ash ready seed={seed} wep_gem={} shd_gem={} equipped={equipped} removed_old={removed_old}",
+                            swap.wep_gem, swap.shield_gem
+                        ));
+                        if equipped {
+                            hud::push_toast("起手装备已附带随机战灰", [228, 198, 136]);
+                        } else {
+                            hud::push_toast("随机战灰装备已发入背包", [228, 198, 136]);
+                        }
+                    }
+                    starting_ash::SwapProgress::TimedOut => {
+                        emit_log(format!("perfumer starting ash swap timed out seed={seed}"));
+                    }
+                }
+            }
+        } else if !ash_done
+            && ctx.snapshot.in_combat == 0
+            && (uses_class_rules || kit_done || get_state_u64(KEY_KIT_SEED) == Some(seed))
+            && let Some(swap) = starting_ash::try_begin_upgrade(
+                data,
+                seed,
+                PERFUMER_BOTTLE_RAW,
+                PERFUMER_SHIELD_RAW,
+                give_item,
+            )
+        {
+            set_state_u64(KEY_ASH_SEED, seed);
+            emit_log(format!(
+                "perfumer starting ash rolled seed={seed} wep_gem={} shd_gem={}",
+                swap.wep_gem, swap.shield_gem
+            ));
+            if let Ok(mut rt) = runtime_state().lock() {
+                rt.ash_granted_seed = Some(seed);
+                rt.pending_ash_swap = Some(swap);
+            }
+        }
         if uses_class_rules || kit_done || get_state_u64(KEY_KIT_SEED) == Some(seed) {
             refill_for_room_if_needed(
                 data,
@@ -965,7 +1021,7 @@ pub extern "C" fn erdtree_tower_plugin_init(api: *const TowerPluginApiV1) -> i32
 
     let desc = TowerModDesc {
         id: c"tyh050828.perfumer".as_ptr(),
-        version: c"1.1.2".as_ptr(),
+        version: c"1.1.3".as_ptr(),
         name: c"调香师职业（Demo）".as_ptr(),
         author: c"蓝波大人".as_ptr(),
         scope: SCOPE_GAMEPLAY,
@@ -1115,11 +1171,11 @@ pub extern "C" fn erdtree_tower_plugin_init(api: *const TowerPluginApiV1) -> i32
     match unsafe { damage_hook::install() } {
         Ok(()) => {
             HOOK_INSTALLED.store(true, Ordering::Release);
-            emit_log("perfumer plugin v1.1.2 initialized (v145 ClassRules + art + before_hp hook + event fix)");
+            emit_log("perfumer plugin v1.1.3 initialized (v145 ClassRules + starting random ash + before_hp hook)");
         }
         Err(e) => {
             HOOK_INSTALLED.store(false, Ordering::Release);
-            emit_log(format!("perfumer plugin v1.1.2 safe fallback: {e}"));
+            emit_log(format!("perfumer plugin v1.1.3 safe fallback: {e}"));
         }
     }
 
@@ -1154,6 +1210,7 @@ mod tests {
             KEY_PERFUMER_SEED,
             KEY_KIT_SEED,
             KEY_LAST_EVENT_NODE,
+            KEY_ASH_SEED,
         ] {
             assert!(valid_sdk_id(id), "invalid id: {id}");
             assert!(id.contains(':'), "missing colon in {id}");
@@ -1197,5 +1254,24 @@ mod tests {
         assert!(!should_refill_room(5, 0, false));
         assert!(should_refill_room(0, 0, true));
         assert_eq!(event_node_key(42, 1, 0), "42:1:0");
+    }
+
+    #[test]
+    fn starting_ash_pools_and_roll_are_valid() {
+        assert_eq!(starting_ash::WEAPON_ASH_POOL.len(), 108);
+        assert_eq!(starting_ash::SHIELD_ASH_POOL.len(), 11);
+        assert!(!starting_ash::WEAPON_ASH_POOL.contains(&30900));
+        assert!(!starting_ash::WEAPON_ASH_POOL.contains(&91169));
+        assert!(!starting_ash::SHIELD_ASH_POOL.contains(&30900));
+        assert!(!starting_ash::SHIELD_ASH_POOL.contains(&91169));
+
+        assert_eq!(starting_ash::roll_starting_ash(&[], 42, 1), None);
+        let w1 = starting_ash::roll_starting_ash(&starting_ash::WEAPON_ASH_POOL, 12345, 0x5745_5041_5348_0001).unwrap();
+        let w2 = starting_ash::roll_starting_ash(&starting_ash::WEAPON_ASH_POOL, 12345, 0x5745_5041_5348_0001).unwrap();
+        assert_eq!(w1, w2);
+        assert!(starting_ash::WEAPON_ASH_POOL.contains(&w1));
+
+        let s1 = starting_ash::roll_starting_ash(&starting_ash::SHIELD_ASH_POOL, 12345, 0x5348_4441_5348_0002).unwrap();
+        assert!(starting_ash::SHIELD_ASH_POOL.contains(&s1));
     }
 }
