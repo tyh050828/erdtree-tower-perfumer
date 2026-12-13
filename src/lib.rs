@@ -558,6 +558,13 @@ fn is_refill_room(room_kind: u8) -> bool {
     matches!(room_kind, 1..=3 | 7)
 }
 
+/// 判定当前节点是否应触发不枯香囊补给：
+/// 上游 v145 以 u32::MAX 作为空节点哨兵（node_id == 0 为第 0 号真实房间），
+/// 同时允许断线重连后战斗中兜底触发。
+pub fn should_refill_room(room_kind: u8, node_id: u32, in_combat: bool) -> bool {
+    (is_refill_room(room_kind) || in_combat) && node_id != u32::MAX
+}
+
 fn read_cstr(ptr: *const c_char) -> Option<String> {
     if ptr.is_null() {
         return None;
@@ -588,8 +595,15 @@ fn grant_starting_kit_if_needed(seed: u64, kit_done: bool) {
     show_notice("调香师开局装备与全套基础香药已发入背包", 4000);
 }
 
-fn refill_for_room_if_needed(data: &PlayerGameData, seed: u64, act: u8, node_id: u32, room_kind: u8) {
-    if !is_refill_room(room_kind) || node_id == 0 {
+fn refill_for_room_if_needed(
+    data: &PlayerGameData,
+    seed: u64,
+    act: u8,
+    node_id: u32,
+    room_kind: u8,
+    in_combat: bool,
+) {
+    if !should_refill_room(room_kind, node_id, in_combat) {
         return;
     }
     let key = (seed, act, node_id);
@@ -748,8 +762,8 @@ extern "C" fn hook_on_tick(ctx: *const TowerTickContext) {
                             if let Ok(mut rt) = runtime_state().lock() {
                                 rt.not_perfumer_seed = Some(seed);
                             }
-                            disable_runtime_hooks();
                         }
+                        disable_runtime_hooks();
                         return;
                     }
                 }
@@ -804,6 +818,7 @@ extern "C" fn hook_on_tick(ctx: *const TowerTickContext) {
                 ctx.snapshot.act,
                 ctx.snapshot.node_id,
                 room_kind,
+                ctx.snapshot.in_combat != 0,
             );
         }
 
@@ -920,7 +935,7 @@ pub extern "C" fn erdtree_tower_plugin_init(api: *const TowerPluginApiV1) -> i32
 
     let desc = TowerModDesc {
         id: c"tyh050828.perfumer".as_ptr(),
-        version: c"1.1.0".as_ptr(),
+        version: c"1.1.1".as_ptr(),
         name: c"调香师职业（Demo）".as_ptr(),
         author: c"蓝波大人".as_ptr(),
         scope: SCOPE_GAMEPLAY,
@@ -1024,17 +1039,13 @@ pub extern "C" fn erdtree_tower_plugin_init(api: *const TowerPluginApiV1) -> i32
     }
 
     let shop_items = [
-        (c"tyh050828.perfumer:bottle_firespark".as_ptr(), 0u8, 61_500_000, 1800, 1i16, 45u16),
-        (c"tyh050828.perfumer:bottle_chilling".as_ptr(), 0u8, 61_510_000, 1800, 1i16, 45u16),
-        (c"tyh050828.perfumer:bottle_frenzy".as_ptr(), 0u8, 61_520_000, 1800, 1i16, 45u16),
-        (c"tyh050828.perfumer:bottle_lightning".as_ptr(), 0u8, 61_530_000, 1800, 1i16, 45u16),
-        (c"tyh050828.perfumer:bottle_poison".as_ptr(), 0u8, 61_540_000, 1800, 1i16, 45u16),
-        (c"tyh050828.perfumer:aromatic_uplifting".as_ptr(), 3u8, 3_500, 450, 3i16, 55u16),
-        (c"tyh050828.perfumer:aromatic_spark".as_ptr(), 3u8, 3_510, 350, 5i16, 55u16),
-        (c"tyh050828.perfumer:aromatic_poison".as_ptr(), 3u8, 3_580, 350, 4i16, 55u16),
-        (c"tyh050828.perfumer:aromatic_acid".as_ptr(), 3u8, 3_610, 350, 4i16, 55u16),
-        (c"tyh050828.perfumer:aromatic_ironjar".as_ptr(), 3u8, 3_520, 500, 2i16, 55u16),
-        (c"tyh050828.perfumer:aromatic_bloodboil".as_ptr(), 3u8, 3_550, 500, 2i16, 55u16),
+        (c"tyh050828.perfumer:bottle_chilling".as_ptr(), 0u8, 61_510_000, 1800, 1i16, 18u16),
+        (c"tyh050828.perfumer:bottle_frenzy".as_ptr(), 0u8, 61_520_000, 1800, 1i16, 18u16),
+        (c"tyh050828.perfumer:bottle_lightning".as_ptr(), 0u8, 61_530_000, 1800, 1i16, 18u16),
+        (c"tyh050828.perfumer:bottle_poison".as_ptr(), 0u8, 61_540_000, 1800, 1i16, 18u16),
+        (c"tyh050828.perfumer:aromatic_acid".as_ptr(), 3u8, 3_610, 350, 4i16, 22u16),
+        (c"tyh050828.perfumer:aromatic_ironjar".as_ptr(), 3u8, 3_520, 500, 2i16, 22u16),
+        (c"tyh050828.perfumer:aromatic_bloodboil".as_ptr(), 3u8, 3_550, 500, 2i16, 22u16),
     ];
     for (id, item_kind, item_id, price, quantity, weight) in shop_items {
         let def = TowerShopItemDef {
@@ -1074,11 +1085,11 @@ pub extern "C" fn erdtree_tower_plugin_init(api: *const TowerPluginApiV1) -> i32
     match unsafe { damage_hook::install() } {
         Ok(()) => {
             HOOK_INSTALLED.store(true, Ordering::Release);
-            emit_log("perfumer plugin v1.1.0 initialized (v145 ClassRules + art + before_hp hook ready)");
+            emit_log("perfumer plugin v1.1.1 initialized (v145 ClassRules + art + before_hp hook ready)");
         }
         Err(e) => {
             HOOK_INSTALLED.store(false, Ordering::Release);
-            emit_log(format!("perfumer plugin v1.1.0 safe fallback: {e}"));
+            emit_log(format!("perfumer plugin v1.1.1 safe fallback: {e}"));
         }
     }
 
@@ -1145,5 +1156,14 @@ mod tests {
         assert_eq!(scale_resonance_damage(1_000, 20), 1_200);
         assert_eq!(scale_resonance_damage(1_000, 35), 1_350);
         assert_eq!(scale_resonance_damage(0, 35), 0);
+    }
+
+    #[test]
+    fn room_refill_handles_node_zero_and_sentinel() {
+        assert!(should_refill_room(1, 0, false));
+        assert!(should_refill_room(7, 0, false));
+        assert!(!should_refill_room(1, u32::MAX, false));
+        assert!(!should_refill_room(5, 0, false));
+        assert!(should_refill_room(0, 0, true));
     }
 }
