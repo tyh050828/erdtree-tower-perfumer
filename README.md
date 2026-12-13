@@ -17,7 +17,7 @@
   前往 Release 页面下载 [**`ErdtreeTower-2.6.0-v142-Perfumer-FullPatch.zip`**](https://github.com/tyh050828/erdtree-tower-perfumer/releases/download/full-patch-2.6.0-v142/ErdtreeTower-2.6.0-v142-Perfumer-FullPatch.zip)
 - **创意工坊轻量版**：在黄金树爬塔启动器「创意工坊」中直接点击安装即可（无需覆盖主程序）。
 
-| 对比项 | 完整原生版（仅限 `v142`） | 创意工坊插件版（`perfumer_plugin.dll` · `v1.1.1`） |
+| 对比项 | 完整原生版（仅限 `v142`） | 创意工坊插件版（`perfumer_plugin.dll` · `v1.1.2`） |
 |---|---|---|
 | 独立职业栏位 & 专属立绘 | 支持（第 7 列独立职业 + 调香师立绘） | `2.6.0 正式版 (v145)` 原生支持调香师立绘（复用影刃栏位卡槽） |
 | 12 格调香师局外特质树 & 熟练度护符 | 支持（含 Lv 1/3/6/10 解锁护符） | 无局外树，核心特质改为 2 枚局内余烬 |

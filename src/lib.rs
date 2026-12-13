@@ -112,6 +112,7 @@ const ID_EVENT_SECRET_GARDEN: &str = "tyh050828.perfumer:secret_garden";
 
 const KEY_PERFUMER_SEED: &str = "tyh050828.perfumer:seed";
 const KEY_KIT_SEED: &str = "tyh050828.perfumer:kit_seed";
+const KEY_LAST_EVENT_NODE: &str = "tyh050828.perfumer:last_ev_node";
 
 const BIT_ENDLESS_SATCHEL: u32 = 1 << 0;
 const BIT_SECRET_BLEND: u32 = 1 << 1;
@@ -318,6 +319,7 @@ struct RuntimeState {
     last_refill_node: Option<(u64, u8, u32)>,
     last_counts: Option<(u64, [u64; 6])>,
     skip_consume_check: bool,
+    last_event_node: Option<String>,
 }
 
 fn runtime_state() -> &'static Mutex<RuntimeState> {
@@ -360,6 +362,10 @@ fn has_ember(id: &str) -> bool {
 }
 
 fn get_state_u64(key: &str) -> Option<u64> {
+    get_state_string(key)?.trim().parse::<u64>().ok()
+}
+
+fn get_state_string(key: &str) -> Option<String> {
     let api = api_ref()?;
     let ckey = CString::new(key).ok()?;
     let mut buf = [0u8; 64];
@@ -368,14 +374,22 @@ fn get_state_u64(key: &str) -> Option<u64> {
         return None;
     }
     let len = (rc as usize).min(buf.len() - 1);
-    std::str::from_utf8(&buf[..len]).ok()?.trim().parse::<u64>().ok()
+    std::str::from_utf8(&buf[..len]).ok().map(|s| s.trim().to_owned())
 }
 
 fn set_state_u64(key: &str, val: u64) {
+    set_state_string(key, &val.to_string());
+}
+
+fn set_state_string(key: &str, val: &str) {
     let Some(api) = api_ref() else { return };
-    if let (Ok(k), Ok(v)) = (CString::new(key), CString::new(val.to_string())) {
+    if let (Ok(k), Ok(v)) = (CString::new(key), CString::new(val)) {
         let _ = (api.set_custom_state)(k.as_ptr(), v.as_ptr());
     }
+}
+
+pub fn event_node_key(seed: u64, act: u8, node_id: u32) -> String {
+    format!("{seed}:{act}:{node_id}")
 }
 
 fn splitmix64(mut x: u64) -> u64 {
@@ -665,11 +679,27 @@ extern "C" fn hook_on_room_enter(ctx: *const TowerRoomContext) {
         if let Some(ev_id) = read_cstr(ctx.custom_event_id)
             && ev_id == ID_EVENT_SECRET_GARDEN
         {
+            let ev_key = event_node_key(ctx.snapshot.seed, ctx.snapshot.act, ctx.snapshot.node_id);
+            let already_done = runtime_state()
+                .lock()
+                .ok()
+                .is_some_and(|rt| rt.last_event_node.as_deref() == Some(ev_key.as_str()))
+                || get_state_string(KEY_LAST_EVENT_NODE).as_deref() == Some(ev_key.as_str());
+            if already_done {
+                return;
+            }
+            if let Ok(mut rt) = runtime_state().lock() {
+                rt.last_event_node = Some(ev_key.clone());
+            }
+            set_state_string(KEY_LAST_EVENT_NODE, &ev_key);
+
             give_item((0x4000_0000 | AROMATIC_UPLIFTING) as i32, 2, -1);
             give_item((0x4000_0000 | AROMATIC_ACID) as i32, 2, -1);
             give_item((0x4000_0000 | AROMATIC_IRONJAR) as i32, 1, -1);
             give_item((0x4000_0000 | AROMATIC_BLOODBOIL) as i32, 1, -1);
-            hud::push_toast("秘密花园：收获全套稀世香药", [212, 232, 148]);
+            if ACTIVE.load(Ordering::Acquire) {
+                hud::push_toast("秘密花园：收获全套稀世香药", [212, 232, 148]);
+            }
             show_notice(
                 "秘密花园的余香：获得振奋香 ×2、酸雾香 ×2、铁壶香 ×1、狂热香 ×1",
                 4200,
@@ -935,7 +965,7 @@ pub extern "C" fn erdtree_tower_plugin_init(api: *const TowerPluginApiV1) -> i32
 
     let desc = TowerModDesc {
         id: c"tyh050828.perfumer".as_ptr(),
-        version: c"1.1.1".as_ptr(),
+        version: c"1.1.2".as_ptr(),
         name: c"调香师职业（Demo）".as_ptr(),
         author: c"蓝波大人".as_ptr(),
         scope: SCOPE_GAMEPLAY,
@@ -1085,11 +1115,11 @@ pub extern "C" fn erdtree_tower_plugin_init(api: *const TowerPluginApiV1) -> i32
     match unsafe { damage_hook::install() } {
         Ok(()) => {
             HOOK_INSTALLED.store(true, Ordering::Release);
-            emit_log("perfumer plugin v1.1.1 initialized (v145 ClassRules + art + before_hp hook ready)");
+            emit_log("perfumer plugin v1.1.2 initialized (v145 ClassRules + art + before_hp hook + event fix)");
         }
         Err(e) => {
             HOOK_INSTALLED.store(false, Ordering::Release);
-            emit_log(format!("perfumer plugin v1.1.1 safe fallback: {e}"));
+            emit_log(format!("perfumer plugin v1.1.2 safe fallback: {e}"));
         }
     }
 
@@ -1123,6 +1153,7 @@ mod tests {
             ID_EVENT_SECRET_GARDEN,
             KEY_PERFUMER_SEED,
             KEY_KIT_SEED,
+            KEY_LAST_EVENT_NODE,
         ] {
             assert!(valid_sdk_id(id), "invalid id: {id}");
             assert!(id.contains(':'), "missing colon in {id}");
@@ -1165,5 +1196,6 @@ mod tests {
         assert!(!should_refill_room(1, u32::MAX, false));
         assert!(!should_refill_room(5, 0, false));
         assert!(should_refill_room(0, 0, true));
+        assert_eq!(event_node_key(42, 1, 0), "42:1:0");
     }
 }
