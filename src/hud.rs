@@ -61,6 +61,10 @@ pub(crate) struct PerfumerHudState {
     pub resonance_bonus_pct: u16,
     pub blazing_mist: bool,
     pub sublime_aroma: bool,
+    pub harmony_active: bool,
+    pub harmony_count: u8,
+    pub harmony_atk_pct: u16,
+    pub harmony_def_pct: u16,
     pub hook_active: bool,
 }
 
@@ -331,6 +335,12 @@ impl Renderer {
             "调香师 · 调香秘艺就绪".to_string()
         };
 
+        if snap.harmony_active {
+            status.push_str(&format!(
+                "  ·  百香 {}/6 (+{}%攻/+{}%防)",
+                snap.harmony_count, snap.harmony_atk_pct, snap.harmony_def_pct
+            ));
+        }
         if !snap.resonance_active && snap.blazing_mist {
             status.push_str("  ·  烈焰");
         }
@@ -650,7 +660,7 @@ fn run_loop() {
 
         let client_h = client_rect.bottom;
         let s = (client_h as f32 / 1080.0).clamp(0.65, 1.8);
-        let width = (460.0 * s).round() as i32;
+        let width = (560.0 * s).round() as i32;
         let mut origin = POINT { x: 0, y: 0 };
         unsafe {
             let _ = ClientToScreen(game_hwnd, &mut origin);

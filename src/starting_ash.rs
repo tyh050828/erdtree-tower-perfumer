@@ -178,8 +178,8 @@ fn resolve_remove_fn() -> Option<RemoveFn> {
         .map(|addr| unsafe { std::mem::transmute::<usize, RemoveFn>(addr) })
 }
 
-fn is_base_weapon(item_id: ItemId, raw: i32) -> bool {
-    item_id.category() == ItemCategory::Weapon && (item_id.param_id() / 100) * 100 == raw as u32
+pub(crate) fn is_unupgraded_base_weapon(item_id: ItemId, raw: i32) -> bool {
+    item_id.category() == ItemCategory::Weapon && item_id.param_id() == raw as u32
 }
 
 fn collect_matching_weapons(data: &PlayerGameData, raw: i32) -> Vec<(u32, GaitemHandle)> {
@@ -190,7 +190,7 @@ fn collect_matching_weapons(data: &PlayerGameData, raw: i32) -> Vec<(u32, Gaitem
         .enumerate()
         .filter_map(|(i, slot)| {
             let entry = slot.as_option()?;
-            if entry.quantity > 0 && is_base_weapon(entry.item_id, raw) {
+            if entry.quantity > 0 && is_unupgraded_base_weapon(entry.item_id, raw) {
                 Some((key_cap + i as u32, entry.gaitem_handle))
             } else {
                 None

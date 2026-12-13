@@ -6,9 +6,9 @@ mod damage_hook;
 mod hud;
 mod starting_ash;
 
-use std::ffi::{CStr, CString, c_char};
+use std::ffi::{CString, c_char};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -108,18 +108,21 @@ const ID_EMBER_ENDLESS_SATCHEL: &str = "tyh050828.perfumer:endless_satchel";
 const ID_EMBER_SECRET_BLEND: &str = "tyh050828.perfumer:secret_blend";
 const ID_EMBER_BLAZING_MIST: &str = "tyh050828.perfumer:blazing_mist";
 const ID_EMBER_SUBLIME_AROMA: &str = "tyh050828.perfumer:sublime_aroma";
-
-const ID_EVENT_SECRET_GARDEN: &str = "tyh050828.perfumer:secret_garden";
+const ID_EMBER_AROMA_HARMONY: &str = "tyh050828.perfumer:aroma_harmony";
 
 const KEY_PERFUMER_SEED: &str = "tyh050828.perfumer:seed";
 const KEY_KIT_SEED: &str = "tyh050828.perfumer:kit_seed";
-const KEY_LAST_EVENT_NODE: &str = "tyh050828.perfumer:last_ev_node";
 const KEY_ASH_SEED: &str = "tyh050828.perfumer:ash_seed";
 
 const BIT_ENDLESS_SATCHEL: u32 = 1 << 0;
 const BIT_SECRET_BLEND: u32 = 1 << 1;
 const BIT_BLAZING_MIST: u32 = 1 << 2;
 const BIT_SUBLIME_AROMA: u32 = 1 << 3;
+const BIT_AROMA_HARMONY: u32 = 1 << 4;
+
+const AROMATIC_MASK_ALL: u8 = (1u8 << AROMATIC_IDS.len()) - 1;
+const HARMONY_ATK_PER_KIND_PCT: u16 = 10;
+const HARMONY_DEF_PER_KIND_PCT: u16 = 8;
 
 const BASE_RESONANCE_MS: u64 = 12_000;
 const BASE_RESONANCE_BONUS_PCT: u16 = 20;
@@ -296,8 +299,10 @@ fn active_custom_class_id() -> Option<String> {
 // 战斗钩子快路径原子快照（禁止在伤害回调里拿重锁或读写游戏世界对象）
 static RNG_STATE: AtomicU64 = AtomicU64::new(0);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
+static WAS_ACTIVE: AtomicBool = AtomicBool::new(false);
 static OWNER_BITS: AtomicU64 = AtomicU64::new(0);
 static EMBER_FLAGS: AtomicU32 = AtomicU32::new(0);
+static USED_AROMATICS_MASK: AtomicU8 = AtomicU8::new(0);
 static UPTIME_MS: AtomicU64 = AtomicU64::new(0);
 
 static RESONANCE_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
@@ -314,15 +319,16 @@ static RUNTIME: OnceLock<Mutex<RuntimeState>> = OnceLock::new();
 
 #[derive(Default)]
 struct RuntimeState {
-    active_seed: Option<u64>,
-    not_perfumer_seed: Option<u64>,
-    kit_granted_seed: Option<u64>,
+    confirmed_run: bool,
+    not_perfumer_run: bool,
+    kit_granted: bool,
     last_room_kind: u8,
     last_refill_node: Option<(u64, u8, u32)>,
-    last_counts: Option<(u64, [u64; 6])>,
+    last_counts: Option<[u64; 6]>,
     skip_consume_check: bool,
-    last_event_node: Option<String>,
-    ash_granted_seed: Option<u64>,
+    harmony_room_key: Option<(u64, u8, u32)>,
+    used_aromatics_mask: u8,
+    ash_granted: bool,
     pending_ash_swap: Option<starting_ash::PendingAshSwap>,
 }
 
@@ -365,8 +371,8 @@ fn has_ember(id: &str) -> bool {
     (api.has_custom_ember)(c.as_ptr()) == 1
 }
 
-fn get_state_u64(key: &str) -> Option<u64> {
-    get_state_string(key)?.trim().parse::<u64>().ok()
+fn has_state(key: &str) -> bool {
+    get_state_string(key).is_some_and(|s| !s.is_empty())
 }
 
 fn get_state_string(key: &str) -> Option<String> {
@@ -390,10 +396,6 @@ fn set_state_string(key: &str, val: &str) {
     if let (Ok(k), Ok(v)) = (CString::new(key), CString::new(val)) {
         let _ = (api.set_custom_state)(k.as_ptr(), v.as_ptr());
     }
-}
-
-pub fn event_node_key(seed: u64, act: u8, node_id: u32) -> String {
-    format!("{seed}:{act}:{node_id}")
 }
 
 fn splitmix64(mut x: u64) -> u64 {
@@ -439,6 +441,60 @@ pub fn resonance_params(blazing_mist: bool) -> (u64, u16) {
     }
 }
 
+/// 纯函数：统计本次 tick 消耗了哪些种类的调香瓶道具（按 `AROMATIC_IDS` 位掩码返回）
+pub fn consumed_aromatics_mask(prev: [u64; 6], cur: [u64; 6]) -> u8 {
+    let mut mask = 0u8;
+    for i in 0..AROMATIC_IDS.len() {
+        if cur[i] < prev[i] {
+            mask |= 1u8 << i;
+        }
+    }
+    mask
+}
+
+/// 纯函数：统计已使用过的不同调香瓶道具种数（0..=6）
+pub fn count_used_aromatics(mask: u8) -> u8 {
+    (mask & AROMATIC_MASK_ALL).count_ones() as u8
+}
+
+/// 纯函数：根据已使用的不同香药种数返回「百香交响」的 (增伤%, 减伤%)
+pub fn harmony_bonuses(used_kinds: u8) -> (u16, u16) {
+    let n = u16::from(used_kinds.min(AROMATIC_IDS.len() as u8));
+    (n * HARMONY_ATK_PER_KIND_PCT, n * HARMONY_DEF_PER_KIND_PCT)
+}
+
+/// 纯函数：根据当前房间键 `(seed, act, node_id)` 同步「百香交响」的本关计数，
+/// 切回地图（`node_id == u32::MAX`）或进入下一关时自动清零。
+pub fn sync_harmony_room(
+    current_room: &mut Option<(u64, u8, u32)>,
+    used_mask: &mut u8,
+    seed: u64,
+    act: u8,
+    node_id: u32,
+) -> bool {
+    let next_room = (node_id != u32::MAX).then_some((seed, act, node_id));
+    if *current_room != next_room {
+        *current_room = next_room;
+        if *used_mask != 0 {
+            *used_mask = 0;
+            return true;
+        }
+    }
+    false
+}
+
+/// 纯函数：按减伤百分比缩放玩家受到的伤害（保留至少 1 点非零伤害）
+pub fn scale_incoming_damage(damage: i32, defense_pct: u16) -> i32 {
+    if damage <= 0 {
+        return damage.max(0);
+    }
+    let def = defense_pct.min(80);
+    if def == 0 {
+        return damage;
+    }
+    ((i64::from(damage) * i64::from(100 - def)) / 100).max(1) as i32
+}
+
 fn try_take_cooldown(slot: &AtomicU64, now: u64, cooldown_ms: u64) -> bool {
     let mut prev = slot.load(Ordering::Acquire);
     loop {
@@ -463,37 +519,63 @@ fn perfumer_damage_filter(
         return None;
     }
     let owner = OWNER_BITS.load(Ordering::Acquire);
-    if owner == 0 || attacker_handle != Some(owner) || target_handle == owner {
+    if owner == 0 {
+        return None;
+    }
+
+    let ember_flags = EMBER_FLAGS.load(Ordering::Acquire);
+    let harmony_count = if (ember_flags & BIT_AROMA_HARMONY) != 0 {
+        count_used_aromatics(USED_AROMATICS_MASK.load(Ordering::Acquire))
+    } else {
+        0
+    };
+    let (harmony_atk_pct, harmony_def_pct) = harmony_bonuses(harmony_count);
+
+    // 玩家受击：应用「百香交响」减伤
+    if target_handle == owner {
+        if attacker_handle == Some(owner) || harmony_def_pct == 0 {
+            return None;
+        }
+        let reduced = scale_incoming_damage(damage, harmony_def_pct);
+        return (reduced != damage).then_some(reduced);
+    }
+
+    // 玩家造成伤害：叠加香雾共振与「百香交响」增伤
+    if attacker_handle != Some(owner) {
         return None;
     }
     let now = UPTIME_MS.load(Ordering::Acquire);
     let until = RESONANCE_UNTIL_MS.load(Ordering::Acquire);
-    if until == 0 || now >= until {
+    let resonance_active = until != 0 && now < until;
+    let resonance_pct = if resonance_active {
+        if (ember_flags & BIT_SUBLIME_AROMA) != 0 {
+            if try_take_cooldown(&LAST_SUBLIME_RESTORE_MS, now, SUBLIME_RESTORE_CD_MS) {
+                PENDING_STAMINA_ADD.fetch_add(18, Ordering::Relaxed);
+                PENDING_FP_ADD.fetch_add(10, Ordering::Relaxed);
+            }
+            if try_take_cooldown(&LAST_SUBLIME_REFUND_MS, now, SUBLIME_REFUND_CD_MS)
+                && (next_rand() % 100) < 25
+            {
+                PENDING_SPARK_REFILL.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        RESONANCE_BONUS_PCT.load(Ordering::Acquire)
+    } else {
+        0
+    };
+
+    let total_bonus_pct = resonance_pct.saturating_add(harmony_atk_pct);
+    if total_bonus_pct == 0 {
         return None;
     }
-
-    let bonus_pct = RESONANCE_BONUS_PCT.load(Ordering::Acquire);
-    let scaled = scale_resonance_damage(damage, bonus_pct);
-
-    if (EMBER_FLAGS.load(Ordering::Acquire) & BIT_SUBLIME_AROMA) != 0 {
-        if try_take_cooldown(&LAST_SUBLIME_RESTORE_MS, now, SUBLIME_RESTORE_CD_MS) {
-            PENDING_STAMINA_ADD.fetch_add(18, Ordering::Relaxed);
-            PENDING_FP_ADD.fetch_add(10, Ordering::Relaxed);
-        }
-        if try_take_cooldown(&LAST_SUBLIME_REFUND_MS, now, SUBLIME_REFUND_CD_MS)
-            && (next_rand() % 100) < 25
-        {
-            PENDING_SPARK_REFILL.fetch_add(1, Ordering::Relaxed);
-        }
-    }
-
-    Some(scaled)
+    Some(scale_resonance_damage(damage, total_bonus_pct))
 }
 
 fn disable_runtime_hooks() {
     ACTIVE.store(false, Ordering::Release);
     OWNER_BITS.store(0, Ordering::Release);
     EMBER_FLAGS.store(0, Ordering::Release);
+    USED_AROMATICS_MASK.store(0, Ordering::Release);
     RESONANCE_UNTIL_MS.store(0, Ordering::Release);
     damage_hook::set_filter(None);
     hud::update(PerfumerHudState::default());
@@ -505,6 +587,7 @@ fn read_ember_flags() -> u32 {
     if has_ember(ID_EMBER_SECRET_BLEND) { f |= BIT_SECRET_BLEND; }
     if has_ember(ID_EMBER_BLAZING_MIST) { f |= BIT_BLAZING_MIST; }
     if has_ember(ID_EMBER_SUBLIME_AROMA) { f |= BIT_SUBLIME_AROMA; }
+    if has_ember(ID_EMBER_AROMA_HARMONY) { f |= BIT_AROMA_HARMONY; }
     f
 }
 
@@ -583,18 +666,18 @@ pub fn should_refill_room(room_kind: u8, node_id: u32, in_combat: bool) -> bool 
     (is_refill_room(room_kind) || in_combat) && node_id != u32::MAX
 }
 
-fn read_cstr(ptr: *const c_char) -> Option<String> {
-    if ptr.is_null() {
-        return None;
-    }
-    unsafe { CStr::from_ptr(ptr) }
-        .to_str()
-        .ok()
-        .map(str::to_owned)
+/// 判断 `on_run_start` 是否属于跨幕切换（宿主在第 2 幕及之后会混洗 `snapshot.seed` 并再次触发该回调）
+pub fn is_act_transition_start(act: u8) -> bool {
+    act > 1
 }
 
-fn grant_starting_kit_if_needed(seed: u64, kit_done: bool) {
-    if kit_done {
+/// 判断当前快照是否应执行一次性第 1 幕开局初始化（旧宿主补装 / 起手随机战灰替换）
+pub fn should_run_act1_setup(act: u8, already_done: bool) -> bool {
+    act == 1 && !already_done
+}
+
+fn grant_starting_kit_if_needed(seed: u64, act: u8, kit_done: bool) {
+    if !should_run_act1_setup(act, kit_done) {
         return;
     }
     give_item(PERFUMER_SHIELD_RAW, 1, -1);
@@ -607,7 +690,7 @@ fn grant_starting_kit_if_needed(seed: u64, kit_done: bool) {
     give_item((0x4000_0000 | AROMATIC_POISON) as i32, 4, -1);
     set_state_u64(KEY_KIT_SEED, seed);
     if let Ok(mut rt) = runtime_state().lock() {
-        rt.kit_granted_seed = Some(seed);
+        rt.kit_granted = true;
         rt.skip_consume_check = true;
     }
     show_notice("调香师开局装备与全套基础香药已发入背包", 4000);
@@ -648,22 +731,38 @@ fn refill_for_room_if_needed(
     }
 }
 
+fn reset_run_runtime_state() {
+    if let Ok(mut rt) = runtime_state().lock() {
+        *rt = RuntimeState::default();
+    }
+    USED_AROMATICS_MASK.store(0, Ordering::Release);
+    RESONANCE_UNTIL_MS.store(0, Ordering::Release);
+    RESONANCE_MAX_MS.store(BASE_RESONANCE_MS, Ordering::Release);
+    RESONANCE_BONUS_PCT.store(BASE_RESONANCE_BONUS_PCT, Ordering::Release);
+    LAST_SUBLIME_RESTORE_MS.store(0, Ordering::Release);
+    LAST_SUBLIME_REFUND_MS.store(0, Ordering::Release);
+    PENDING_STAMINA_ADD.store(0, Ordering::Relaxed);
+    PENDING_FP_ADD.store(0, Ordering::Relaxed);
+    PENDING_SPARK_REFILL.store(0, Ordering::Relaxed);
+}
+
 extern "C" fn hook_on_run_start(ctx: *const TowerRunContext) {
     let Some(ctx) = (unsafe { ctx.as_ref() }) else {
         return;
     };
     let _ = catch_unwind(AssertUnwindSafe(|| {
-        if let Ok(mut rt) = runtime_state().lock() {
-            *rt = RuntimeState::default();
+        if is_act_transition_start(ctx.snapshot.act) {
+            if let Ok(mut rt) = runtime_state().lock() {
+                rt.last_room_kind = 0;
+                rt.skip_consume_check = true;
+                rt.harmony_room_key = None;
+                rt.used_aromatics_mask = 0;
+                rt.pending_ash_swap = None;
+            }
+            USED_AROMATICS_MASK.store(0, Ordering::Release);
+        } else {
+            reset_run_runtime_state();
         }
-        RESONANCE_UNTIL_MS.store(0, Ordering::Release);
-        RESONANCE_MAX_MS.store(BASE_RESONANCE_MS, Ordering::Release);
-        RESONANCE_BONUS_PCT.store(BASE_RESONANCE_BONUS_PCT, Ordering::Release);
-        LAST_SUBLIME_RESTORE_MS.store(0, Ordering::Release);
-        LAST_SUBLIME_REFUND_MS.store(0, Ordering::Release);
-        PENDING_STAMINA_ADD.store(0, Ordering::Relaxed);
-        PENDING_FP_ADD.store(0, Ordering::Relaxed);
-        PENDING_SPARK_REFILL.store(0, Ordering::Relaxed);
 
         if ctx.snapshot.base_class_index != BASE_CLASS_SAMURAI {
             disable_runtime_hooks();
@@ -677,38 +776,17 @@ extern "C" fn hook_on_room_enter(ctx: *const TowerRoomContext) {
     };
     let _ = catch_unwind(AssertUnwindSafe(|| {
         if let Ok(mut rt) = runtime_state().lock() {
+            let rt = &mut *rt;
             rt.last_room_kind = ctx.room_kind;
-        }
-
-        if let Some(ev_id) = read_cstr(ctx.custom_event_id)
-            && ev_id == ID_EVENT_SECRET_GARDEN
-        {
-            let ev_key = event_node_key(ctx.snapshot.seed, ctx.snapshot.act, ctx.snapshot.node_id);
-            let already_done = runtime_state()
-                .lock()
-                .ok()
-                .is_some_and(|rt| rt.last_event_node.as_deref() == Some(ev_key.as_str()))
-                || get_state_string(KEY_LAST_EVENT_NODE).as_deref() == Some(ev_key.as_str());
-            if already_done {
-                return;
-            }
-            if let Ok(mut rt) = runtime_state().lock() {
-                rt.last_event_node = Some(ev_key.clone());
-            }
-            set_state_string(KEY_LAST_EVENT_NODE, &ev_key);
-
-            give_item((0x4000_0000 | AROMATIC_UPLIFTING) as i32, 2, -1);
-            give_item((0x4000_0000 | AROMATIC_ACID) as i32, 2, -1);
-            give_item((0x4000_0000 | AROMATIC_IRONJAR) as i32, 1, -1);
-            give_item((0x4000_0000 | AROMATIC_BLOODBOIL) as i32, 1, -1);
-            if ACTIVE.load(Ordering::Acquire) {
-                hud::push_toast("秘密花园：收获全套稀世香药", [212, 232, 148]);
-            }
-            show_notice(
-                "秘密花园的余香：获得振奋香 ×2、酸雾香 ×2、铁壶香 ×1、狂热香 ×1",
-                4200,
+            let s = &ctx.snapshot;
+            sync_harmony_room(
+                &mut rt.harmony_room_key,
+                &mut rt.used_aromatics_mask,
+                s.seed,
+                s.act,
+                s.node_id,
             );
-            return;
+            USED_AROMATICS_MASK.store(rt.used_aromatics_mask, Ordering::Release);
         }
 
         if is_combat_room(ctx.room_kind) && has_ember(ID_EMBER_SECRET_BLEND) {
@@ -732,6 +810,11 @@ extern "C" fn hook_on_room_clear(ctx: *const TowerRoomContext) {
         return;
     };
     let _ = catch_unwind(AssertUnwindSafe(|| {
+        if let Ok(mut rt) = runtime_state().lock() {
+            rt.used_aromatics_mask = 0;
+        }
+        USED_AROMATICS_MASK.store(0, Ordering::Release);
+
         if is_combat_room(ctx.room_kind) && has_ember(ID_EMBER_ENDLESS_SATCHEL) {
             give_item((0x4000_0000 | AROMATIC_UPLIFTING) as i32, 1, -1);
             give_item((0x4000_0000 | AROMATIC_SPARK) as i32, 2, -1);
@@ -749,23 +832,28 @@ extern "C" fn hook_on_tick(ctx: *const TowerTickContext) {
     UPTIME_MS.store(ctx.uptime_ms, Ordering::Relaxed);
 
     if ctx.snapshot.active == 0 {
+        if WAS_ACTIVE.swap(false, Ordering::AcqRel) {
+            reset_run_runtime_state();
+        }
         disable_runtime_hooks();
         return;
     }
+    WAS_ACTIVE.store(true, Ordering::Release);
 
     let _ = catch_unwind(AssertUnwindSafe(|| {
         let seed = ctx.snapshot.seed;
+        let act = ctx.snapshot.act;
         let (is_perfumer, kit_done, ash_done, room_kind) = {
             let Ok(rt) = runtime_state().lock() else {
                 return;
             };
-            if rt.not_perfumer_seed == Some(seed) {
+            if rt.not_perfumer_run {
                 return;
             }
             (
-                rt.active_seed == Some(seed) || get_state_u64(KEY_PERFUMER_SEED) == Some(seed),
-                rt.kit_granted_seed == Some(seed) || get_state_u64(KEY_KIT_SEED) == Some(seed),
-                rt.ash_granted_seed == Some(seed) || get_state_u64(KEY_ASH_SEED) == Some(seed),
+                rt.confirmed_run || has_state(KEY_PERFUMER_SEED),
+                rt.kit_granted || has_state(KEY_KIT_SEED),
+                rt.ash_granted || has_state(KEY_ASH_SEED),
                 rt.last_room_kind,
             )
         };
@@ -780,14 +868,14 @@ extern "C" fn hook_on_tick(ctx: *const TowerTickContext) {
                     Some(ID_PERFUMER_CLASS) => {
                         set_state_u64(KEY_PERFUMER_SEED, seed);
                         if let Ok(mut rt) = runtime_state().lock() {
-                            rt.active_seed = Some(seed);
+                            rt.confirmed_run = true;
                         }
                         show_notice("【调香师已就位】不枯香囊与香雾共振已激活", 4500);
                         emit_log(format!("perfumer v145 run confirmed seed={seed}"));
                     }
                     Some(_) => {
                         if let Ok(mut rt) = runtime_state().lock() {
-                            rt.not_perfumer_seed = Some(seed);
+                            rt.not_perfumer_run = true;
                         }
                         disable_runtime_hooks();
                         return;
@@ -795,18 +883,20 @@ extern "C" fn hook_on_tick(ctx: *const TowerTickContext) {
                     None => {
                         if ctx.snapshot.in_combat != 0 {
                             if let Ok(mut rt) = runtime_state().lock() {
-                                rt.not_perfumer_seed = Some(seed);
+                                rt.not_perfumer_run = true;
                             }
                         }
                         disable_runtime_hooks();
                         return;
                     }
                 }
+            } else if let Ok(mut rt) = runtime_state().lock() {
+                rt.confirmed_run = true;
             }
         } else if !is_perfumer {
             if ctx.snapshot.base_class_index != BASE_CLASS_SAMURAI {
                 if let Ok(mut rt) = runtime_state().lock() {
-                    rt.not_perfumer_seed = Some(seed);
+                    rt.not_perfumer_run = true;
                 }
                 disable_runtime_hooks();
                 return;
@@ -814,14 +904,14 @@ extern "C" fn hook_on_tick(ctx: *const TowerTickContext) {
             if detect_perfumer_inventory(world) {
                 set_state_u64(KEY_PERFUMER_SEED, seed);
                 if let Ok(mut rt) = runtime_state().lock() {
-                    rt.active_seed = Some(seed);
+                    rt.confirmed_run = true;
                 }
                 show_notice("【调香师已就位】不枯香囊与香雾共振已激活", 4500);
                 emit_log(format!("perfumer run detected seed={seed}"));
             } else {
                 if ctx.snapshot.in_combat != 0 {
                     if let Ok(mut rt) = runtime_state().lock() {
-                        rt.not_perfumer_seed = Some(seed);
+                        rt.not_perfumer_run = true;
                     }
                     disable_runtime_hooks();
                 }
@@ -842,7 +932,7 @@ extern "C" fn hook_on_tick(ctx: *const TowerTickContext) {
         // v145 下武器、防具、护符与 4 种香药已由宿主原生发放；仅 v142 回退需补发余下装备
         let uses_class_rules = HAS_CLASS_RULES.load(Ordering::Acquire);
         if !uses_class_rules {
-            grant_starting_kit_if_needed(seed, kit_done);
+            grant_starting_kit_if_needed(seed, act, kit_done);
         }
 
         let data = unsafe { player.player_game_data.as_mut() };
@@ -876,9 +966,9 @@ extern "C" fn hook_on_tick(ctx: *const TowerTickContext) {
                     }
                 }
             }
-        } else if !ash_done
+        } else if should_run_act1_setup(act, ash_done)
             && ctx.snapshot.in_combat == 0
-            && (uses_class_rules || kit_done || get_state_u64(KEY_KIT_SEED) == Some(seed))
+            && (uses_class_rules || kit_done || has_state(KEY_KIT_SEED))
             && let Some(swap) = starting_ash::try_begin_upgrade(
                 data,
                 seed,
@@ -893,15 +983,15 @@ extern "C" fn hook_on_tick(ctx: *const TowerTickContext) {
                 swap.wep_gem, swap.shield_gem
             ));
             if let Ok(mut rt) = runtime_state().lock() {
-                rt.ash_granted_seed = Some(seed);
+                rt.ash_granted = true;
                 rt.pending_ash_swap = Some(swap);
             }
         }
-        if uses_class_rules || kit_done || get_state_u64(KEY_KIT_SEED) == Some(seed) {
+        if uses_class_rules || kit_done || has_state(KEY_KIT_SEED) || act > 1 {
             refill_for_room_if_needed(
                 data,
                 seed,
-                ctx.snapshot.act,
+                act,
                 ctx.snapshot.node_id,
                 room_kind,
                 ctx.snapshot.in_combat != 0,
@@ -935,30 +1025,51 @@ extern "C" fn hook_on_tick(ctx: *const TowerTickContext) {
         let flags = read_ember_flags();
         let blazing = (flags & BIT_BLAZING_MIST) != 0;
         let sublime = (flags & BIT_SUBLIME_AROMA) != 0;
+        let harmony = (flags & BIT_AROMA_HARMONY) != 0;
 
-        // 实时检测香药消耗，触发香雾共振
+        // 实时检测香药消耗，触发香雾共振并记录本关不同调香瓶道具种类（用于「百香交响」）
         let cur_counts = read_aromatic_counts(data);
         let in_combat_window = ctx.snapshot.in_combat != 0 || is_combat_room(room_kind);
-        let mut triggered_resonance = false;
+        let mut consumed_mask = 0u8;
+        let mut new_kinds = 0u8;
+        let mut used_mask = 0u8;
         if let Ok(mut rt) = runtime_state().lock() {
             let skip = std::mem::take(&mut rt.skip_consume_check);
+            let (mut room_key, mut mask) = (rt.harmony_room_key, rt.used_aromatics_mask);
+            sync_harmony_room(&mut room_key, &mut mask, seed, act, ctx.snapshot.node_id);
+            rt.harmony_room_key = room_key;
+            rt.used_aromatics_mask = mask;
             if !skip
                 && in_combat_window
-                && let Some((prev_seed, prev_counts)) = rt.last_counts
-                && prev_seed == seed
-                && cur_counts.iter().zip(prev_counts.iter()).any(|(c, p)| c < p)
+                && let Some(prev_counts) = rt.last_counts
             {
-                triggered_resonance = true;
+                consumed_mask = consumed_aromatics_mask(prev_counts, cur_counts);
+                new_kinds = consumed_mask & !rt.used_aromatics_mask;
+                if new_kinds != 0 {
+                    rt.used_aromatics_mask |= consumed_mask;
+                }
             }
-            rt.last_counts = Some((seed, cur_counts));
+            used_mask = rt.used_aromatics_mask;
+            rt.last_counts = Some(cur_counts);
         }
+
+        let triggered_resonance = consumed_mask != 0;
+        let harmony_count = count_used_aromatics(used_mask);
+        let (harmony_atk_pct, harmony_def_pct) = harmony_bonuses(harmony_count);
 
         if triggered_resonance {
             let (duration_ms, bonus_pct) = resonance_params(blazing);
             RESONANCE_MAX_MS.store(duration_ms, Ordering::Release);
             RESONANCE_BONUS_PCT.store(bonus_pct, Ordering::Release);
             RESONANCE_UNTIL_MS.store(ctx.uptime_ms.saturating_add(duration_ms), Ordering::Release);
-            if blazing {
+            if harmony && new_kinds != 0 {
+                hud::push_toast(
+                    format!(
+                        "百香交响 {harmony_count}/6 · 全伤 +{harmony_atk_pct}% / 减伤 +{harmony_def_pct}%（共振激活）"
+                    ),
+                    [184, 232, 156],
+                );
+            } else if blazing {
                 hud::push_toast(
                     format!("烈焰香雾共振 · 全伤害 +{bonus_pct}% (18s)"),
                     [255, 168, 76],
@@ -976,6 +1087,7 @@ extern "C" fn hook_on_tick(ctx: *const TowerTickContext) {
         };
         OWNER_BITS.store(owner_bits, Ordering::Release);
         EMBER_FLAGS.store(flags, Ordering::Release);
+        USED_AROMATICS_MASK.store(used_mask, Ordering::Release);
 
         let hook_ok = HOOK_INSTALLED.load(Ordering::Acquire);
         if hook_ok {
@@ -999,6 +1111,10 @@ extern "C" fn hook_on_tick(ctx: *const TowerTickContext) {
             resonance_bonus_pct: RESONANCE_BONUS_PCT.load(Ordering::Acquire),
             blazing_mist: blazing,
             sublime_aroma: sublime,
+            harmony_active: harmony,
+            harmony_count,
+            harmony_atk_pct,
+            harmony_def_pct,
             hook_active: hook_ok,
         });
     }));
@@ -1021,7 +1137,7 @@ pub extern "C" fn erdtree_tower_plugin_init(api: *const TowerPluginApiV1) -> i32
 
     let desc = TowerModDesc {
         id: c"tyh050828.perfumer".as_ptr(),
-        version: c"1.1.3".as_ptr(),
+        version: c"1.1.4".as_ptr(),
         name: c"调香师职业（Demo）".as_ptr(),
         author: c"蓝波大人".as_ptr(),
         scope: SCOPE_GAMEPLAY,
@@ -1119,6 +1235,15 @@ pub extern "C" fn erdtree_tower_plugin_init(api: *const TowerPluginApiV1) -> i32
             class_mask,
             weight: 35,
         },
+        TowerEmberDef {
+            id: c"tyh050828.perfumer:aroma_harmony".as_ptr(),
+            name: c"百香交响".as_ptr(),
+            effect: c"本关每使用 1 种不同调香瓶道具（共 6 种）\n获得全伤害 +10%、受击减伤 +8%（最高 +60% / 48%，下关重置）"
+                .as_ptr(),
+            quality: 3,
+            class_mask,
+            weight: 45,
+        },
     ];
     for e in &embers {
         let _ = (api_ref.register_ember)(handle, e);
@@ -1145,16 +1270,6 @@ pub extern "C" fn erdtree_tower_plugin_init(api: *const TowerPluginApiV1) -> i32
         let _ = (api_ref.register_shop_item)(handle, &def);
     }
 
-    let event = TowerEventDef {
-        id: c"tyh050828.perfumer:secret_garden".as_ptr(),
-        title: c"调香师的秘密花园".as_ptr(),
-        desc: c"在隐藏花圃中采集稀世香药：立即收获振奋香 ×2、酸雾香 ×2、铁壶香 ×1 与狂热香 ×1"
-            .as_ptr(),
-        weight: 45,
-        min_act: 1,
-    };
-    let _ = (api_ref.register_event)(handle, &event);
-
     let hooks = TowerHooksV1 {
         on_tick: Some(hook_on_tick),
         on_run_start: Some(hook_on_run_start),
@@ -1171,11 +1286,11 @@ pub extern "C" fn erdtree_tower_plugin_init(api: *const TowerPluginApiV1) -> i32
     match unsafe { damage_hook::install() } {
         Ok(()) => {
             HOOK_INSTALLED.store(true, Ordering::Release);
-            emit_log("perfumer plugin v1.1.3 initialized (v145 ClassRules + starting random ash + before_hp hook)");
+            emit_log("perfumer plugin v1.1.4 initialized (v145 ClassRules + starting random ash + aroma harmony + before_hp hook)");
         }
         Err(e) => {
             HOOK_INSTALLED.store(false, Ordering::Release);
-            emit_log(format!("perfumer plugin v1.1.3 safe fallback: {e}"));
+            emit_log(format!("perfumer plugin v1.1.4 safe fallback: {e}"));
         }
     }
 
@@ -1206,10 +1321,9 @@ mod tests {
             ID_EMBER_SECRET_BLEND,
             ID_EMBER_BLAZING_MIST,
             ID_EMBER_SUBLIME_AROMA,
-            ID_EVENT_SECRET_GARDEN,
+            ID_EMBER_AROMA_HARMONY,
             KEY_PERFUMER_SEED,
             KEY_KIT_SEED,
-            KEY_LAST_EVENT_NODE,
             KEY_ASH_SEED,
         ] {
             assert!(valid_sdk_id(id), "invalid id: {id}");
@@ -1253,7 +1367,6 @@ mod tests {
         assert!(!should_refill_room(1, u32::MAX, false));
         assert!(!should_refill_room(5, 0, false));
         assert!(should_refill_room(0, 0, true));
-        assert_eq!(event_node_key(42, 1, 0), "42:1:0");
     }
 
     #[test]
@@ -1273,5 +1386,82 @@ mod tests {
 
         let s1 = starting_ash::roll_starting_ash(&starting_ash::SHIELD_ASH_POOL, 12345, 0x5348_4441_5348_0002).unwrap();
         assert!(starting_ash::SHIELD_ASH_POOL.contains(&s1));
+    }
+
+    #[test]
+    fn cross_act_guards_and_unupgraded_weapon_matching() {
+        assert!(!is_act_transition_start(1));
+        assert!(is_act_transition_start(2));
+        assert!(is_act_transition_start(3));
+
+        assert!(should_run_act1_setup(1, false));
+        assert!(!should_run_act1_setup(1, true));
+        assert!(!should_run_act1_setup(2, false));
+        assert!(!should_run_act1_setup(3, false));
+
+        let bottle_base = ItemId::new(ItemCategory::Weapon, PERFUMER_BOTTLE_RAW as u32).unwrap();
+        let bottle_plus1 = ItemId::new(ItemCategory::Weapon, PERFUMER_BOTTLE_RAW as u32 + 1).unwrap();
+        let bottle_plus15 = ItemId::new(ItemCategory::Weapon, PERFUMER_BOTTLE_RAW as u32 + 15).unwrap();
+        let bottle_plus25 = ItemId::new(ItemCategory::Weapon, PERFUMER_BOTTLE_RAW as u32 + 25).unwrap();
+        let bottle_infused = ItemId::new(ItemCategory::Weapon, PERFUMER_BOTTLE_RAW as u32 + 100).unwrap();
+        let shield_base = ItemId::new(ItemCategory::Weapon, PERFUMER_SHIELD_RAW as u32).unwrap();
+        let shield_plus5 = ItemId::new(ItemCategory::Weapon, PERFUMER_SHIELD_RAW as u32 + 5).unwrap();
+        let hood = ItemId::new(ItemCategory::Protector, PERFUMER_HOOD_RAW).unwrap();
+        let aromatic = ItemId::new(ItemCategory::Goods, AROMATIC_SPARK).unwrap();
+
+        assert!(starting_ash::is_unupgraded_base_weapon(bottle_base, PERFUMER_BOTTLE_RAW));
+        assert!(!starting_ash::is_unupgraded_base_weapon(bottle_plus1, PERFUMER_BOTTLE_RAW));
+        assert!(!starting_ash::is_unupgraded_base_weapon(bottle_plus15, PERFUMER_BOTTLE_RAW));
+        assert!(!starting_ash::is_unupgraded_base_weapon(bottle_plus25, PERFUMER_BOTTLE_RAW));
+        assert!(!starting_ash::is_unupgraded_base_weapon(bottle_infused, PERFUMER_BOTTLE_RAW));
+
+        assert!(starting_ash::is_unupgraded_base_weapon(shield_base, PERFUMER_SHIELD_RAW));
+        assert!(!starting_ash::is_unupgraded_base_weapon(shield_plus5, PERFUMER_SHIELD_RAW));
+        assert!(!starting_ash::is_unupgraded_base_weapon(hood, PERFUMER_HOOD_RAW as i32));
+        assert!(!starting_ash::is_unupgraded_base_weapon(aromatic, AROMATIC_SPARK as i32));
+    }
+
+    #[test]
+    fn aroma_harmony_tracks_distinct_consumables_and_scales_atk_def() {
+        let prev = [3, 5, 4, 2, 1, 1];
+        let cur = [2, 5, 3, 2, 2, 0];
+        let mask = consumed_aromatics_mask(prev, cur);
+        assert_eq!(mask, 0b100101);
+        assert_eq!(count_used_aromatics(mask), 3);
+        assert_eq!(count_used_aromatics(0), 0);
+        assert_eq!(count_used_aromatics(0xFF), 6);
+
+        assert_eq!(harmony_bonuses(0), (0, 0));
+        assert_eq!(harmony_bonuses(1), (10, 8));
+        assert_eq!(harmony_bonuses(3), (30, 24));
+        assert_eq!(harmony_bonuses(6), (60, 48));
+        assert_eq!(harmony_bonuses(9), (60, 48));
+
+        assert_eq!(scale_incoming_damage(1_000, 0), 1_000);
+        assert_eq!(scale_incoming_damage(1_000, 24), 760);
+        assert_eq!(scale_incoming_damage(1_000, 48), 520);
+        assert_eq!(scale_incoming_damage(1, 48), 1);
+        assert_eq!(scale_incoming_damage(0, 48), 0);
+        assert_eq!(scale_resonance_damage(1_000, 35 + 60), 1_950);
+
+        let mut room_key = None;
+        let mut used_mask = 0u8;
+        assert!(!sync_harmony_room(&mut room_key, &mut used_mask, 42, 1, 0));
+        used_mask = 0b000101;
+        assert!(!sync_harmony_room(&mut room_key, &mut used_mask, 42, 1, 0));
+        assert_eq!(used_mask, 0b000101);
+
+        assert!(sync_harmony_room(&mut room_key, &mut used_mask, 42, 1, u32::MAX));
+        assert_eq!(used_mask, 0);
+        assert_eq!(room_key, None);
+
+        assert!(!sync_harmony_room(&mut room_key, &mut used_mask, 42, 1, 1));
+        used_mask = 0b000011;
+        assert!(sync_harmony_room(&mut room_key, &mut used_mask, 42, 1, 2));
+        assert_eq!(used_mask, 0);
+
+        used_mask = 0b001000;
+        assert!(sync_harmony_room(&mut room_key, &mut used_mask, 99, 2, 0));
+        assert_eq!(used_mask, 0);
     }
 }
