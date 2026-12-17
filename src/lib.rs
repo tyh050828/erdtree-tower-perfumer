@@ -1,6 +1,6 @@
 //! 黄金树爬塔（Erdtree Tower）独立玩法扩展插件（Demo）：调香师职业（Perfumer）。
 //! 基于 Erdtree Tower Plugin SDK v1 (`erdtree_tower_api_v1.h`)，`scope = TOWER_SCOPE_GAMEPLAY`。
-//! 兼容黄金树爬塔 2.6.0+ 与艾尔登法环本体 2.6.x / 2.7.0 / 2.7.1 / 2.7.2.0（零硬编码 RVA，特征码扫描叠加挂钩）。
+//! 兼容黄金树爬塔 2.6.0 / 2.6.1（v145 / v146）与艾尔登法环本体 2.6.x / 2.7.0 / 2.7.1 / 2.7.2.0（零硬编码 RVA，特征码扫描叠加挂钩）。
 
 mod damage_hook;
 mod hud;
@@ -1137,7 +1137,7 @@ pub extern "C" fn erdtree_tower_plugin_init(api: *const TowerPluginApiV1) -> i32
 
     let desc = TowerModDesc {
         id: c"tyh050828.perfumer".as_ptr(),
-        version: c"1.1.4".as_ptr(),
+        version: c"1.1.5".as_ptr(),
         name: c"调香师职业（Demo）".as_ptr(),
         author: c"蓝波大人".as_ptr(),
         scope: SCOPE_GAMEPLAY,
@@ -1286,11 +1286,11 @@ pub extern "C" fn erdtree_tower_plugin_init(api: *const TowerPluginApiV1) -> i32
     match unsafe { damage_hook::install() } {
         Ok(()) => {
             HOOK_INSTALLED.store(true, Ordering::Release);
-            emit_log("perfumer plugin v1.1.4 initialized (v145 ClassRules + starting random ash + aroma harmony + before_hp hook)");
+            emit_log("perfumer plugin v1.1.5 initialized (v145/v146 ClassRules + starting random ash + aroma harmony + before_hp hook)");
         }
         Err(e) => {
             HOOK_INSTALLED.store(false, Ordering::Release);
-            emit_log(format!("perfumer plugin v1.1.4 safe fallback: {e}"));
+            emit_log(format!("perfumer plugin v1.1.5 safe fallback: {e}"));
         }
     }
 
